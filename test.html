@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Goal Fund Tracker: calculation tests</title>
+<link rel="stylesheet" href="styles.css">
+<style>body{padding:20px}.t{padding:6px 0;border-bottom:1px solid var(--line)}.t small{display:block;color:var(--muted);font-family:var(--f-num)}</style></head>
+<body><div class="wrap"><h1>Calculation tests</h1><p id="sum" class="muted">Running…</p><div id="out"></div></div>
+<script type="module">
+import { runTests } from './js/calc.test.js';
+const r = runTests(); const failed = r.filter(t => !t.pass).length;
+document.getElementById('sum').innerHTML = `<span class="chip ${failed ? 'bad' : 'good'}">${r.length - failed} of ${r.length} passed</span>`;
+document.getElementById('out').innerHTML = r.map(t => `<div class="t"><span class="${t.pass ? 'pos' : 'neg'}">${t.pass ? 'PASS' : 'FAIL'}</span> ${t.name}${t.detail ? `<small>${t.detail.replace(/</g, '&lt;')}</small>` : ''}</div>`).join('');
+window.__testResults = r;
+</script></body></html>
