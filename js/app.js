@@ -26,10 +26,15 @@ function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;
 function toast(m) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = m; t.setAttribute('role', 'status'); document.body.appendChild(t); setTimeout(() => t.remove(), 1800); }
 function strip(o) { const { id, ...rest } = o; return rest; }
 function fundName(code) { const h = S.holdings.find(x => String(x.schemeCode) === String(code)); return (h && h.schemeName) || (S.nav[code] && S.nav[code].schemeName) || String(code); }
-function typeOf(code) { return fundType(fundName(code), (S.nav[code] || {}).category); }
+function isFDCode(code) { return String(code).startsWith('FD-'); }
+function typeOf(code) { return isFDCode(code) ? 'Fixed deposit' : fundType(fundName(code), (S.nav[code] || {}).category); }
 function expR(h) { return C.expectedReturn(h, ctx()); }
 function baseReturn(code) { const r = S.settings.expectedReturns || {}; return r[code] != null ? +r[code] : C.defaultReturn(fundName(code), (S.nav[code] || {}).category); }
-function codes() { return [...new Set(S.holdings.map(h => String(h.schemeCode)))]; }
+// Mutual fund scheme codes (these have NAVs). allCodes() also includes fixed deposits.
+function codes() { return [...new Set(S.holdings.filter(h => !C.isFD(h)).map(h => String(h.schemeCode)))]; }
+function allCodes() { return [...new Set(S.holdings.map(h => String(h.schemeCode)))]; }
+const STALE_DAYS = 30;
+function staleSince(code) { const n = S.nav[code]; if (!n || !n.latestDate) return null; return (todayT() - parse(n.latestDate)) / DAY > STALE_DAYS ? n.latestDate : null; }
 function goalsSorted() { return S.goals.slice().sort((a, b) => (a.priority || 0) - (b.priority || 0)); }
 function goalById(id) { return S.goals.find(g => g.id === id); }
 
@@ -98,7 +103,8 @@ async function refreshNavs(only) {
         const ser = C.parseMfapiHistory(j);
         if (ser.length < 2) throw new Error('no NAV data');
         const from = earliestDate(code);
-        const trimmed = ser.filter(p => p[0] >= from);
+        let trimmed = ser.filter(p => p[0] >= from);
+        if (trimmed.length < 30) trimmed = ser.slice(-60); // keep recent points even if the scheme stopped publishing long ago
         const last = ser[ser.length - 1];
         const doc = { schemeName: (j.meta && j.meta.scheme_name) || fundName(code), category: (j.meta && j.meta.scheme_category) || '', fundHouse: (j.meta && j.meta.fund_house) || '',
           latestNav: last[1], latestDate: iso(last[0]), fetchedAt: Date.now(), history: C.encodeSeries(trimmed) };
@@ -220,7 +226,11 @@ function emptyView() {
   <p>Load your 8 goals (targets and dates only, no funds). You then add your own funds, SIPs and lump sums. Or start from scratch with your own goals.</p>
   <div class="actions" style="justify-content:center"><button class="btn-primary" data-act="seed-plan">Load my 8 goals</button><button data-act="goal-new"><i class="ti ti-plus" aria-hidden="true"></i>Start from scratch</button></div></div>`;
 }
-function navNote(c) { return c.navMissing ? '<span class="fund-err">NAV not loaded, tap Refresh</span>' : ''; }
+function navNote(c, code) {
+  const st = code && staleSince(code);
+  if (st) return `<span class="fund-err">This scheme stopped publishing NAVs on ${fmtD(parse(st))} (closed or merged). Remove it and add the current plan.</span>`;
+  return c && c.navMissing ? `<span class="fund-err">NAV not loaded yet, shown at cost (${inr(c.atCost)}). Tap Refresh.</span>` : '';
+}
 
 function overviewView() {
   const cache = {}; const gs = goalsSorted().map(g => C.computeGoal(g, ctx(), cache));
@@ -238,7 +248,7 @@ function overviewView() {
   }).join('');
   const withVal = gs.filter(x => x.value > 0);
   if (withVal.length) addChart('ovDonut', { type: 'doughnut', data: { labels: withVal.map(x => x.g.name), datasets: [{ data: withVal.map(x => Math.round(x.value)), borderColor: css('--surface'), backgroundColor: ['#0E6E64', '#3FB7A7', '#B86E08', '#E5A23E', '#5B7F95', '#8FB3C7', '#7A5C99', '#B79CD1', '#6C8F4E', '#C47B6A'] }] }, options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { color: css('--ink'), boxWidth: 12 } }, tooltip: { callbacks: { label: c => `${c.label}: ${inr(c.parsed)}` } } } } });
-  const funds = codes().map(code => { const a = fundAgg(code); return { code, v: a.val, i: a.inv, x: a.xirr }; }).filter(x => x.i > 0).sort((a, b) => b.v - a.v);
+  const funds = allCodes().map(code => { const a = fundAgg(code); return { code, v: a.val, i: a.inv, x: a.xirr }; }).filter(x => x.i > 0).sort((a, b) => b.v - a.v);
   const fTot = funds.reduce((a, f) => ({ i: a.i + f.i, v: a.v + f.v }), { i: 0, v: 0 });
   const lines = S.holdings.filter(h => C.computeHolding(h, ctx()).invested > 0).length;
   return topbar('Overview', 'Good to see you') + `
@@ -253,7 +263,7 @@ function overviewView() {
   <p class="muted" style="font-size:.76rem;margin:0">Projection = today's value grown at each fund's expected return plus remaining SIPs. Bars cap at 150% of target.</p></section>
   <div class="grid2">
     <section class="card"><h2>Value by goal</h2>${withVal.length ? '<div class="chart-box"><canvas id="ovDonut" aria-label="Current value split by goal"></canvas></div>' : '<p class="muted">Appears after your first instalment.</p>'}</section>
-    <section class="card"><h2>Your funds</h2>${funds.length ? `<div class="table-wrap"><table><thead><tr><th>Fund</th><th>Invested</th><th>Value</th><th>Gain</th><th>XIRR</th></tr></thead><tbody>${funds.map(f => `<tr><td><a href="#fund-${f.code}">${esc(shortName(fundName(f.code)))}</a><span class="sub">${typeOf(f.code)}</span></td><td class="num">${inr(f.i)}</td><td class="num">${inr(f.v)}</td><td class="num ${f.v - f.i >= 0 ? 'pos' : 'neg'}">${signed(f.v - f.i)}</td><td class="num">${pct(f.x)}</td></tr>`).join('')}</tbody>
+    <section class="card"><h2>Your funds</h2>${funds.length ? `<div class="table-wrap"><table><thead><tr><th>Fund</th><th>Invested</th><th>Value</th><th>Gain</th><th>XIRR</th></tr></thead><tbody>${funds.map(f => `<tr><td>${isFDCode(f.code) ? esc(fundName(f.code)) : `<a href="#fund-${f.code}">${esc(shortName(fundName(f.code)))}</a>`}<span class="sub">${typeOf(f.code)}</span></td><td class="num">${inr(f.i)}</td><td class="num">${inr(f.v)}</td><td class="num ${f.v - f.i >= 0 ? 'pos' : 'neg'}">${signed(f.v - f.i)}</td><td class="num">${pct(f.x)}</td></tr>`).join('')}</tbody>
     <tfoot><tr class="total"><td>Total</td><td class="num">${inr(fTot.i)}</td><td class="num">${inr(fTot.v)}</td><td class="num ${fTot.v - fTot.i >= 0 ? 'pos' : 'neg'}">${signed(fTot.v - fTot.i)}</td><td class="num">${pct(xr)}</td></tr></tfoot></table></div>`
       : `<div class="empty" style="padding:20px 8px"><p>${S.holdings.length ? 'No instalments yet. Values appear after your first SIP date.' : 'Add your first fund to a goal.'}</p>${S.holdings.length ? '' : '<a class="btn" href="#goals">Go to goals</a>'}</div>`}</section>
   </div>`;
@@ -279,8 +289,13 @@ function goalView(id) {
     const paused = C.isPaused(h); const ended = h.sipEnd && parse(h.sipEnd) < now; const future = parse(h.sipStart) > now; const lo = C.isLumpOnly(h);
     const stt = lo ? '<span class="chip neutral">Lump sum only</span>' : paused ? '<span class="chip warn">Paused</span>' : ended ? '<span class="chip neutral">Stopped</span>' : future ? `<span class="chip neutral">From ${fmtM(h.sipStart)}</span>` : '<span class="chip good">Active</span>';
     const lumps = S.lumps.filter(l => l.holdingId === h.id);
-    const code = String(h.schemeCode);
-    return `<tr><td><a href="#fund-${code}">${esc(shortName(h.schemeName))}</a><span class="sub">${typeOf(code)} · ${(expR(h) * 100).toFixed(1)}% expected · ${stt}</span>${navNote(c)}</td>
+    const code = String(h.schemeCode); const fd = C.isFD(h);
+    if (fd) return `<tr><td>${esc(h.schemeName)}<span class="sub">Fixed deposit · ${(+h.fdRate || 0).toFixed(2)}% ${esc(h.fdCompounding || 'quarterly')}${h.fdMaturity ? ' · matures ' + fmtD(parse(h.fdMaturity)) : ''}</span></td>
+      <td class="num">–<span class="sub">FD</span></td><td class="num">${lumps.length}<span class="sub">deposit${lumps.length === 1 ? '' : 's'}</span></td>
+      <td class="num">${inr(c.invested)}</td><td class="num">${inr(c.value)}<span class="sub">with interest</span></td>
+      <td class="num ${c.gain >= 0 ? 'pos' : 'neg'}">${signed(c.gain)}<span class="sub">${c.invested ? pct(c.abs) : ''}</span></td><td class="num">${pct(c.xirr)}</td>
+      <td><div class="actions" style="flex-wrap:nowrap"><button class="btn-sm" data-act="fd-edit" data-id="${h.id}"><i class="ti ti-pencil" aria-hidden="true"></i>Edit</button><button class="btn-sm" data-act="hold-manage" data-id="${h.id}"><i class="ti ti-dots" aria-hidden="true"></i>Manage</button></div></td></tr>`;
+    return `<tr><td><a href="#fund-${code}">${esc(shortName(h.schemeName))}</a><span class="sub">${typeOf(code)} · ${(expR(h) * 100).toFixed(1)}% expected · ${stt}</span>${navNote(c, code)}</td>
       <td class="num">${lo ? '–<span class="sub">no SIP</span>' : `${inrFull(C.currentSip(h, now) || C.plannedAmount(h, Math.max(now, parse(h.sipStart))))}<span class="sub">on the ${ordinal(C.paramsAt(h, now).day)}${+h.stepUpPct ? ` · +${h.stepUpPct}%/yr` : ''}</span>`}</td>
       <td class="num">${c.count}${lumps.length ? `<span class="sub">+${lumps.length} lump sum${lumps.length > 1 ? 's' : ''}</span>` : ''}</td>
       <td class="num">${inr(c.invested)}</td><td class="num">${inr(c.value)}<span class="sub">${c.units.toFixed(3)} units</span></td>
@@ -290,12 +305,12 @@ function goalView(id) {
   const lumps = S.lumps.filter(l => x.rows.some(r => r.h.id === l.holdingId)).sort((a, b) => parse(a.date) - parse(b.date));
   const lumpRows = lumps.map(l => { const h = S.holdings.find(z => z.id === l.holdingId); return `<tr><td>${fmtD(parse(l.date))}<span class="sub">${esc(l.note || '')}</span></td><td>${esc(shortName(h ? h.schemeName : ''))}</td><td class="num">${inrFull(l.amount)}</td><td><div class="actions"><button class="btn-sm" data-act="lump-edit" data-id="${l.id}">Edit</button><button class="btn-sm btn-danger" data-act="lump-del" data-id="${l.id}" aria-label="Delete lump sum"><i class="ti ti-trash" aria-hidden="true"></i></button></div></td></tr>`; }).join('');
   // invested vs value over time
-  const allTx = x.rows.flatMap(({ h, c }) => c.txns.map(t => ({ ...t, code: String(h.schemeCode) }))).filter(t => t.amount > 0).sort((a, b) => a.t - b.t);
+  const allTx = x.rows.flatMap(({ h, c }) => c.txns.map(t => ({ ...t, h, code: String(h.schemeCode) }))).filter(t => t.amount > 0).sort((a, b) => a.t - b.t);
   if (allTx.length) {
     const pts = []; const d = new Date(allTx[0].t); let y = d.getUTCFullYear(), m = d.getUTCMonth();
     for (let i = 0; i < 900; i++) {
       let t = Date.UTC(y, m, dim(y, m)); if (t > now) t = now; let inv = 0, val = 0; const units = {};
-      allTx.forEach(tx => { if (tx.t <= t) { inv += tx.amount; units[tx.code] = (units[tx.code] || 0) + (tx.units || 0); } });
+      allTx.forEach(tx => { if (tx.t <= t) { inv += tx.amount; if (tx.type === 'FD') val += C.fdValue(tx.h, tx.amount, tx.t, t); else if (tx.navMissing) val += tx.amount; else units[tx.code] = (units[tx.code] || 0) + (tx.units || 0); } });
       Object.entries(units).forEach(([code, u]) => { const nv = C.navAsOf(seriesOf(code), t) || C.navOn(seriesOf(code), t); if (nv) val += u * nv[1]; });
       pts.push({ t, inv, val }); if (t >= now) break; m++; if (m > 11) { m = 0; y++; }
     }
@@ -407,11 +422,11 @@ function ledgerView() {
   return topbar('Transactions', 'One SIP per fund per date, as it appears in your bank and fund statements') + `
   <section class="card"><div class="filters">
     <div class="field"><label for="lfGoal">Goal</label><select id="lfGoal" data-lf="goal"><option value="">All goals</option>${goalsSorted().map(g => `<option value="${g.id}" ${ledgerFilter.goal === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></div>
-    <div class="field"><label for="lfFund">Fund</label><select id="lfFund" data-lf="fund"><option value="">All funds</option>${codes().map(f => `<option value="${f}" ${ledgerFilter.fund === f ? 'selected' : ''}>${esc(shortName(fundName(f)))}</option>`).join('')}</select></div>
-    <div class="field"><label for="lfType">Type</label><select id="lfType" data-lf="type"><option value="">All</option><option ${ledgerFilter.type === 'SIP' ? 'selected' : ''}>SIP</option><option ${ledgerFilter.type === 'Lump sum' ? 'selected' : ''}>Lump sum</option></select></div>
+    <div class="field"><label for="lfFund">Fund</label><select id="lfFund" data-lf="fund"><option value="">All funds</option>${allCodes().map(f => `<option value="${f}" ${ledgerFilter.fund === f ? 'selected' : ''}>${esc(shortName(fundName(f)))}</option>`).join('')}</select></div>
+    <div class="field"><label for="lfType">Type</label><select id="lfType" data-lf="type"><option value="">All</option><option ${ledgerFilter.type === 'SIP' ? 'selected' : ''}>SIP</option><option ${ledgerFilter.type === 'Lump sum' ? 'selected' : ''}>Lump sum</option><option ${ledgerFilter.type === 'FD' ? 'selected' : ''}>FD</option></select></div>
     <div class="stat" style="margin-left:auto"><span class="eyebrow">${rows.length} transactions</span><span class="v" style="font-size:1rem">${inrFull(total)}</span></div></div>
   ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th style="text-align:left">Fund</th><th>Type</th><th>Amount</th><th style="text-align:left">Split across goals</th><th>NAV</th><th>Units</th><th></th></tr></thead><tbody>${body}</tbody></table></div>` : `<div class="empty" style="padding:20px 8px"><p>${S.holdings.length ? 'No transactions yet. They appear from each SIP\u2019s first date.' : 'Add your first fund to a goal. Transactions then appear from each SIP\u2019s first date.'}</p></div>`}
-  <p class="muted" style="font-size:.76rem;margin:0">Each SIP row is the single amount debited for that fund on that date. The split shows how it is allocated to your goals for tracking. Changing an amount spreads the new total across goals in the same proportions. If a SIP date falls on a holiday, the next available NAV is used. Units include 0.005% stamp duty${S.settings.stampDuty === false ? ' (turned off)' : ''}.</p></section>`;
+  <p class="muted" style="font-size:.76rem;margin:0">Each SIP row is the single amount debited for that fund on that date. The split shows how it is allocated to your goals for tracking. Changing an amount spreads the new total across goals in the same proportions. FD rows are deposits; their value includes interest. If a SIP date falls on a holiday, the next available NAV is used. Units include 0.005% stamp duty${S.settings.stampDuty === false ? ' (turned off)' : ''}.</p></section>`;
 }
 
 let planDraft = {};
@@ -502,43 +517,97 @@ function holdForm(h, goalId) {
   <div class="field"><label for="fhStep">Yearly step-up (%)</label><input id="fhStep" type="number" min="0" max="50" step="1" value="${h.stepUpPct}"></div>
   <div class="field"><label for="fhPlan">Plan</label><select id="fhPlan"><option ${h.plan !== 'Regular' ? 'selected' : ''}>Direct</option><option ${h.plan === 'Regular' ? 'selected' : ''}>Regular</option></select></div></div>`;
 }
-let searchTimer = null, searchSeq = 0;
+let searchTimer = null, searchSeq = 0, pickInfo = {};
+const OLD_RX = /z-old|\bupto\b|renamed|institutional|super inst|\bplan [abc]\b|matured|\bfmp\b|fixed maturity|\bseries\b|interval|closed|segregated/i;
+function rankScheme(n) { return (/direct/i.test(n) ? 4 : 0) + (/growth/i.test(n) ? 2 : 0) - (OLD_RX.test(n) ? 20 : 0); }
+// mfapi.in sometimes hangs on a query. Try the text as typed and with " fund" added, in parallel,
+// each with a short timeout and one retry, and show whatever comes back first.
+async function searchOnce(q) {
+  const url = MFAPI + 'search?q=' + encodeURIComponent(q);
+  try { return await fetchJSON(url, 6000); } catch (e) { return await fetchJSON(url, 8000); }
+}
 function wireFundSearch() {
   const inp = $('#fhSearch'); if (!inp) return;
   inp.addEventListener('input', () => {
     clearTimeout(searchTimer); const q = inp.value.trim(); const box = $('#fhResults');
     $('#fhFund').value = ''; $('#fhCode').value = ''; $('#fhPicked').textContent = 'Pick a fund from the list.';
-    if (q.length < 3) { box.hidden = true; return; }
+    box.innerHTML = ''; box.hidden = true; // drop results of the previous text
+    if (q.length < 3) return;
     if (!navigator.onLine) { $('#fhPicked').textContent = 'You are offline. Fund search needs an internet connection.'; return; }
     const seq = ++searchSeq;
-    searchTimer = setTimeout(async () => {
+    searchTimer = setTimeout(() => {
       $('#fhPicked').textContent = 'Searching…';
-      try {
-        const res = await fetchJSON(MFAPI + 'search?q=' + encodeURIComponent(q), 10000);
+      if (/^\d{5,6}$/.test(q)) { // AMFI scheme code typed directly
+        fetchJSON(MFAPI + q + '/latest/', 8000).then(j => { if (seq !== searchSeq) return; const n = j && j.meta && j.meta.scheme_name; if (n) { showResults([{ schemeCode: +q, schemeName: n }]); $('#fhPicked').textContent = 'Pick the fund from the list.'; } else $('#fhPicked').textContent = 'No scheme with that AMFI code.'; })
+          .catch(() => { if (seq === searchSeq) $('#fhPicked').textContent = 'mfapi.in did not answer. Try again in a moment.'; });
+        return;
+      }
+      const variants = [q]; if (!/\bfunds?\b/i.test(q)) variants.push(q + ' fund');
+      const found = new Map(); let pending = variants.length, failed = 0;
+      const update = () => {
         if (seq !== searchSeq) return;
-        const live = (Array.isArray(res) ? res : []).filter(x => !/idcw|dividend|bonus|payout|reinvest/i.test(x.schemeName))
-          .sort((a, b) => (/direct/i.test(b.schemeName) - /direct/i.test(a.schemeName)) || (/growth/i.test(b.schemeName) - /growth/i.test(a.schemeName))).slice(0, 30);
-        showResults(live);
-        $('#fhPicked').textContent = live.length ? 'Pick a fund from the list.' : 'No growth funds found. Try fewer words, for example "parag flexi".';
-      } catch (e) { if (seq === searchSeq) $('#fhPicked').textContent = 'Search failed. Check your connection and try again.'; }
+        const list = [...found.values()].filter(x => !/idcw|dividend|bonus|payout|reinvest/i.test(x.schemeName))
+          .sort((a, b) => rankScheme(b.schemeName) - rankScheme(a.schemeName) || a.schemeName.localeCompare(b.schemeName)).slice(0, 30);
+        showResults(list);
+        if (list.length) $('#fhPicked').textContent = pending ? 'Pick a fund from the list. Still searching…' : 'Pick a fund from the list. Look for "Direct Plan - Growth".';
+        else if (!pending) $('#fhPicked').textContent = failed === variants.length ? 'mfapi.in (the free NAV service) did not answer in time. Wait a few seconds and type again, or add "fund", for example "sbi liquid fund".' : 'No growth plans found. Try different words, for example "sbi liquid fund", or type the 6-digit AMFI code.';
+      };
+      variants.forEach(v => searchOnce(v).then(res => { (Array.isArray(res) ? res : []).forEach(x => found.set(String(x.schemeCode), x)); })
+        .catch(() => { failed++; }).finally(() => { pending--; update(); }));
     }, 350);
   });
 }
 function showResults(list) {
   const box = $('#fhResults'); if (!box) return; box.hidden = !list.length;
-  box.innerHTML = list.map((x, i) => `<button type="button" data-pick="${i}">${esc(x.schemeName)} <span class="muted num" style="font-size:.72rem">${x.schemeCode}</span></button>`).join('');
+  box.innerHTML = list.map((x, i) => `<button type="button" data-pick="${i}">${esc(x.schemeName)} <span class="muted num" style="font-size:.72rem">${x.schemeCode}</span>${OLD_RX.test(x.schemeName) ? ' <span class="chip neutral">likely closed</span>' : ''}</button>`).join('');
   box.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => {
-    const x = list[+b.dataset.pick]; $('#fhFund').value = x.schemeName; $('#fhCode').value = x.schemeCode; $('#fhSearch').value = shortName(x.schemeName);
-    $('#fhPicked').textContent = 'Selected: ' + x.schemeName; box.hidden = true; const pl = $('#fhPlan'); if (pl) pl.value = C.planOf(x.schemeName);
+    const x = list[+b.dataset.pick]; const code = String(x.schemeCode);
+    $('#fhFund').value = x.schemeName; $('#fhCode').value = code; $('#fhSearch').value = shortName(x.schemeName);
+    box.hidden = true; const pl = $('#fhPlan'); if (pl) pl.value = C.planOf(x.schemeName);
+    checkScheme(code, x.schemeName);
   });
 }
+// Confirm the picked scheme is still publishing NAVs, so closed or merged schemes can't be added by mistake.
+function checkScheme(code, name) {
+  const msg = $('#fhPicked'); pickInfo[code] = { state: 'checking' };
+  msg.textContent = 'Selected: ' + name + '. Checking latest NAV…';
+  fetchJSON(MFAPI + encodeURIComponent(code) + '/latest/', 8000).then(j => {
+    const d = j && j.data && j.data[0]; if (!d) throw new Error('no data');
+    const [dd, mm, yy] = d.date.split('-').map(Number); const t = Date.UTC(yy, mm - 1, dd);
+    const stale = (todayT() - t) / DAY > STALE_DAYS;
+    pickInfo[code] = { state: stale ? 'closed' : 'ok', date: t, nav: +d.nav, category: j.meta && j.meta.scheme_category };
+    if ($('#fhCode') && $('#fhCode').value === code) {
+      msg.innerHTML = stale ? `<span class="neg">This scheme stopped publishing NAVs on ${fmtD(t)}. It is closed or merged. Pick the current plan instead.</span>`
+        : `Selected: ${esc(name)}. Latest NAV ₹${(+d.nav).toFixed(4)} on ${fmtD(t)}.`;
+    }
+  }).catch(() => { pickInfo[code] = { state: 'unknown' }; if ($('#fhCode') && $('#fhCode').value === code) msg.textContent = 'Selected: ' + name + '. Could not check the latest NAV right now; you can still save.'; });
+}
+function pickBlocked(code) { return pickInfo[code] && pickInfo[code].state === 'closed' ? 'This scheme is closed or merged (no NAV for over 30 days). Search again and pick the current plan.' : null; }
 function readHold() {
   const schemeName = val('fhFund'), schemeCode = val('fhCode'), amt = +val('fhAmt'), day = +val('fhDay'), start = val('fhStart'), end = val('fhEnd');
   if (!schemeName || !schemeCode) return dlgErr('Search and pick a fund from the list.');
+  if (pickBlocked(schemeCode)) return dlgErr(pickBlocked(schemeCode));
   if (!(amt >= 0) || val('fhAmt') === '') return dlgErr('Enter a monthly SIP amount.');
   if (!(day >= 1 && day <= 28) || !Number.isInteger(day)) return dlgErr('SIP day must be a whole number from 1 to 28.');
   if (!start) return dlgErr('Choose a SIP start date.'); if (end && parse(end) < parse(start)) return dlgErr('End date must be after the start date.');
   return { schemeName, schemeCode: String(schemeCode), sipAmount: amt, sipDay: day, sipStart: start, sipEnd: end, stepUpPct: +val('fhStep') || 0, plan: val('fhPlan') || C.planOf(schemeName) };
+}
+function fdForm(h, withDeposit) {
+  h = h || { schemeName: '', fdRate: '', fdCompounding: 'quarterly', fdMaturity: '' };
+  const opt = (v, l) => `<option value="${v}" ${ (h.fdCompounding || 'quarterly') === v ? 'selected' : ''}>${l}</option>`;
+  return `<div class="form-grid"><div class="field full"><label for="fdName">Bank and FD name</label><input id="fdName" value="${esc(h.schemeName)}" placeholder="SBI FD, 2 years"></div>
+  ${withDeposit ? `<div class="field"><label for="flAmt">Amount deposited (₹)</label><input id="flAmt" type="number" min="1" step="1000"></div><div class="field"><label for="flDate">Start date</label><input id="flDate" type="date" value="${iso(todayT())}"></div>` : ''}
+  <div class="field"><label for="fdRate">Interest rate (% a year)</label><input id="fdRate" type="number" min="0" max="20" step="0.05" value="${h.fdRate}"></div>
+  <div class="field"><label for="fdComp">Interest compounding</label><select id="fdComp">${opt('quarterly', 'Quarterly (most banks)')}${opt('monthly', 'Monthly')}${opt('halfyearly', 'Half-yearly')}${opt('yearly', 'Yearly')}${opt('simple', 'Simple interest (no compounding)')}</select></div>
+  <div class="field"><label for="fdMat">Maturity date (optional)</label><input id="fdMat" type="date" value="${h.fdMaturity || ''}"></div>
+  ${withDeposit ? '<div class="field full"><label for="flNote">Note (optional)</label><input id="flNote" placeholder="FD receipt or account nickname"></div>' : ''}</div>
+  <p class="muted" style="font-size:.76rem;margin:0">Value = deposit plus interest earned so far, compounded as chosen. Interest stops at maturity. Projections grow it at this rate to the goal date, before tax. Do not enter account or receipt numbers.</p>`;
+}
+function readFD() {
+  const name = val('fdName'), rate = +val('fdRate'), mat = val('fdMat');
+  if (!name) return dlgErr('Enter a name for this FD, for example "SBI FD 2 years".');
+  if (val('fdRate') === '' || !(rate >= 0 && rate <= 20)) return dlgErr('Enter the interest rate, for example 7.1.');
+  return { schemeName: name, fdRate: rate, fdCompounding: val('fdComp') || 'quarterly', fdMaturity: mat };
 }
 function lumpForm(l, h) {
   return `<p class="muted" style="margin:0">${esc(shortName(h.schemeName))}</p><div class="form-grid"><div class="field"><label for="flDate">Date</label><input id="flDate" type="date" value="${l.date}"></div>
@@ -597,7 +666,11 @@ const ACT = {
       } });
   },
   'hold-manage': el => {
-    const h = findHolding(el.dataset.id); const lo = C.isLumpOnly(h); const paused = C.isPaused(h); const ended = h.sipEnd && parse(h.sipEnd) < todayT();
+    const h = findHolding(el.dataset.id);
+    if (C.isFD(h)) {
+      const bb = (act, icon, title, sub) => `<button type="button" data-act="${act}" data-id="${h.id}"><i class="ti ${icon}" aria-hidden="true"></i><b>${title}</b><span>${sub}</span></button>`;
+      return openDlg(h.schemeName, `<div class="choice">${bb('fd-edit', 'ti-pencil', 'Edit FD', 'Name, interest rate, compounding, maturity.')}${bb('lump-new', 'ti-cash', 'Add another deposit', 'Same FD terms, new amount and date.')}${bb('hold-move', 'ti-arrow-move-right', 'Move to another goal', 'Moves with all its deposits.')}${bb('hold-del', 'ti-trash', 'Remove from goal', 'Deletes this FD and its deposits.')}</div><p class="muted" style="font-size:.76rem;margin:0">To change a deposit amount or date, use Edit in the Lump sums list below.</p>`, { noFooter: true });
+    } const lo = C.isLumpOnly(h); const paused = C.isPaused(h); const ended = h.sipEnd && parse(h.sipEnd) < todayT();
     const b = (act, icon, title, sub, extra = '') => `<button type="button" data-act="${act}" data-id="${h.id}" ${extra}><i class="ti ${icon}" aria-hidden="true"></i><b>${title}</b><span>${sub}</span></button>`;
     openDlg(shortName(h.schemeName), `<div class="choice">
       ${b('hold-edit', 'ti-pencil', 'Edit SIP', 'Fund, amount, day, start, end, step-up. Rewrites history.')}
@@ -609,7 +682,19 @@ const ACT = {
       ${b('hold-del', 'ti-trash', 'Remove from goal', 'Deletes this fund line and its history.')}
     </div>`, { noFooter: true });
   },
-  'hold-edit': el => { const h = findHolding(el.dataset.id); openDlg('Edit SIP', holdForm(h) + '<p class="muted" style="font-size:.76rem;margin:0">Editing here rewrites the whole SIP history. To change the amount only from a date onward, use "Change SIP".</p>', { onSubmit: () => { const v = readHold(); if (!v) return false; save([setOp('holdings', { ...h, ...v })]); afterNewFund(v.schemeCode); return true; } }); wireFundSearch(); },
+  'fd-edit': el => { const h = findHolding(el.dataset.id); openDlg('Edit fixed deposit', fdForm(h, false), { onSubmit: () => { const v = readFD(); if (!v) return false; save([setOp('holdings', { ...h, ...v })], 'FD saved'); return true; } }); },
+  'add-fd': el => {
+    const goalId = el.dataset.goal;
+    openDlg('Add fixed deposit', fdForm(null, true), { submitLabel: 'Add FD', onSubmit: () => {
+      const f = readFD(); if (!f) return false; const v = readLump(); if (!v) return false;
+      if (f.fdMaturity && parse(f.fdMaturity) <= parse(v.date)) return dlgErr('Maturity date must be after the start date.');
+      const id = store.newId(); const code = 'FD-' + id;
+      save([setOp('holdings', { id, goalId, kind: 'fd', schemeCode: code, ...f, plan: '', sipAmount: 0, sipDay: 1, sipStart: v.date, sipEnd: '', stepUpPct: 0, active: true, sipChanges: [], pauses: [], createdAt: Date.now() }),
+        { type: 'set', coll: 'lumpsums', id: store.newId(), data: { holdingId: id, goalId, schemeCode: code, ...v } }], 'FD added');
+      return true;
+    } });
+  },
+  'hold-edit': el => { const h = findHolding(el.dataset.id); if (C.isFD(h)) return ACT['fd-edit'](el); openDlg('Edit SIP', holdForm(h) + '<p class="muted" style="font-size:.76rem;margin:0">Editing here rewrites the whole SIP history. To change the amount only from a date onward, use "Change SIP".</p>', { onSubmit: () => { const v = readHold(); if (!v) return false; save([setOp('holdings', { ...h, ...v })]); afterNewFund(v.schemeCode); return true; } }); wireFundSearch(); },
   'hold-change': el => {
     const h = findHolding(el.dataset.id); const nm = new Date(todayT()); const next = iso(Date.UTC(nm.getUTCFullYear(), nm.getUTCMonth() + 1, 1)); const p = C.paramsAt(h, todayT());
     const hist = (h.sipChanges || []).map((c, i) => `<li>From ${fmtD(parse(c.effectiveFrom))}: ${inrFull(c.amount)} on the ${ordinal(+c.sipDay)} <button type="button" class="btn-sm btn-ghost btn-danger" data-rmchg="${i}">Remove</button></li>`).join('');
@@ -633,7 +718,7 @@ const ACT = {
       { submitLabel: 'Move', onSubmit: () => { const to = val('mvTo'); save([setOp('holdings', { ...h, goalId: to }), ...S.lumps.filter(l => l.holdingId === h.id).map(l => setOp('lumpsums', { ...l, goalId: to }))], 'Fund moved'); return true; } });
   },
   'hold-del': el => { const h = findHolding(el.dataset.id); confirmDlg('Remove fund from goal?', `Remove ${esc(shortName(h.schemeName))} and its lump sums from this goal? Its history is deleted. To keep history but stop investing, use Pause or Stop instead.`, 'Remove', () => save(holdingDeleteOps(h), 'Fund removed')); },
-  'lump-new': el => { const h = findHolding(el.dataset.id); openDlg('Add lump sum', lumpForm({ date: iso(todayT()), amount: '', note: '' }, h), { onSubmit: () => { const v = readLump(); if (!v) return false; save([{ type: 'set', coll: 'lumpsums', id: store.newId(), data: { holdingId: h.id, goalId: h.goalId, schemeCode: String(h.schemeCode), ...v } }], 'Lump sum added'); return true; } }); },
+  'lump-new': el => { const h = findHolding(el.dataset.id); openDlg(C.isFD(h) ? 'Add deposit to this FD' : 'Add lump sum', lumpForm({ date: iso(todayT()), amount: '', note: '' }, h), { onSubmit: () => { const v = readLump(); if (!v) return false; save([{ type: 'set', coll: 'lumpsums', id: store.newId(), data: { holdingId: h.id, goalId: h.goalId, schemeCode: String(h.schemeCode), ...v } }], 'Lump sum added'); return true; } }); },
   'lump-edit': el => { const l = S.lumps.find(x => x.id === el.dataset.id); const h = findHolding(l.holdingId); openDlg('Edit lump sum', lumpForm(l, h), { onSubmit: () => { const v = readLump(); if (!v) return false; save([setOp('lumpsums', { ...l, ...v })]); return true; } }); },
   'lump-del': el => confirmDlg('Delete lump sum?', 'This removes it from the goal and the ledger.', 'Delete', () => save([delOp('lumpsums', el.dataset.id)], 'Lump sum deleted')),
   'ov-skip': el => save(keysOf(el).map(k => ovDocFromKey(k, { action: 'skip', amount: 0 })), 'Marked skipped'),
@@ -644,7 +729,8 @@ const ACT = {
       { onSubmit: () => { const a = +val('ovAmt'); if (!(a > 0)) return dlgErr('Enter an amount above zero.'); const tot = planned.reduce((x, y) => x + y, 0); save(keys.map((k, i) => ovDocFromKey(k, { action: 'amount', amount: tot > 0 ? a * planned[i] / tot : a / keys.length }))); return true; } });
   },
   'add-choice': el => openDlg('Add to this goal', `<div class="choice"><button type="button" data-act="add-sip" data-goal="${el.dataset.goal}"><i class="ti ti-calendar-repeat" aria-hidden="true"></i><b>Monthly SIP</b><span>A fund with a recurring monthly amount, SIP day, start date and step-up.</span></button>
-    <button type="button" data-act="add-lump" data-goal="${el.dataset.goal}"><i class="ti ti-cash" aria-hidden="true"></i><b>Lump sum</b><span>A one-time investment: fund, amount and date.</span></button></div>`, { noFooter: true }),
+    <button type="button" data-act="add-lump" data-goal="${el.dataset.goal}"><i class="ti ti-cash" aria-hidden="true"></i><b>Lump sum</b><span>A one-time investment into a mutual fund: fund, amount and date.</span></button>
+    <button type="button" data-act="add-fd" data-goal="${el.dataset.goal}"><i class="ti ti-building-bank" aria-hidden="true"></i><b>Fixed deposit</b><span>A bank or post office FD: amount, start date, interest rate and maturity.</span></button></div>`, { noFooter: true }),
   'add-sip': el => {
     const goalId = el.dataset.goal;
     openDlg('Add monthly SIP', holdForm(null, goalId), { submitLabel: 'Add SIP', onSubmit: () => {
@@ -660,6 +746,7 @@ const ACT = {
       <div class="field full"><label for="flNote">Note (optional)</label><input id="flNote" placeholder="Annual bonus"></div></div>`,
       { submitLabel: 'Add lump sum', onSubmit: () => {
         const name = val('fhFund'), code = val('fhCode'); if (!name || !code) return dlgErr('Search and pick a fund from the list.');
+        if (pickBlocked(code)) return dlgErr(pickBlocked(code));
         const v = readLump(); if (!v) return false; const ops = [];
         let h = S.holdings.find(x => x.goalId === goalId && String(x.schemeCode) === String(code));
         if (!h) { h = { id: store.newId(), goalId, schemeCode: String(code), schemeName: name, plan: C.planOf(name), sipAmount: 0, sipDay: 6, sipStart: v.date, sipEnd: '', stepUpPct: 0, active: true, sipChanges: [], pauses: [], createdAt: Date.now() }; ops.push(setOp('holdings', h)); }

@@ -150,6 +150,36 @@ export function runTests() {
     const r = [C.defaultReturn('Kotak Arbitrage Fund - Direct Plan - Growth'), C.defaultReturn('Axis Liquid Fund - Direct Plan - Growth'), C.defaultReturn('UTI Nifty 50 Index Fund - Direct Plan - Growth'), C.defaultReturn('HDFC Flexi Cap Fund - Direct Plan - Growth'), C.defaultReturn('HSBC Midcap Fund - Direct Plan - Growth'), C.defaultReturn('Invesco India Smallcap Fund - Direct Plan - Growth'), C.defaultReturn('Motilal Oswal S&P 500 Index Fund - Direct Plan - Growth')];
     return { pass: r.join(',') === '7,6.5,11,12,13,13,11', detail: r.join(', ') };
   });
+  test('Lump sum with no NAV yet is shown at cost, not ₹0', () => {
+    const h = H('nc', 'Z', 0);
+    const ctx = mkCtx({ holdings: [h], lumps: [{ id: 'l', holdingId: 'nc', goalId: 'g1', schemeCode: 'Z', date: '2026-12-31', amount: 150000 }], series: {}, now: D('2026-12-31') });
+    const c = C.computeHolding(h, ctx);
+    return { pass: c.value === 150000 && c.gain === 0 && c.navMissing, detail: `value ${c.value}, gain ${c.gain}` };
+  });
+  test('Lump sum dated after the last NAV uses the last NAV', () => {
+    const h = H('ln', 'A', 0);
+    const ctx = mkCtx({ holdings: [h], lumps: [{ id: 'l', holdingId: 'ln', goalId: 'g1', schemeCode: 'A', date: '2026-12-31', amount: 100000 }], series: { A: flatSeries('2026-12-01', '2026-12-29', 50) }, now: D('2026-12-31'), stampDuty: false });
+    const c = C.computeHolding(h, ctx);
+    return { pass: near(c.value, 100000, 1e-6) && near(c.units, 2000, 1e-9), detail: `units ${c.units}, value ${c.value}` };
+  });
+  test('FD: ₹1,00,000 at 7% quarterly for exactly 1 year = ₹1,07,186', () => {
+    const h = { id: 'fd', goalId: 'g1', kind: 'fd', schemeCode: 'FD-fd', schemeName: 'SBI FD', fdRate: 7, fdCompounding: 'quarterly', sipAmount: 0, sipStart: '2025-01-01' };
+    const asOf = D('2025-01-01') + C.YEAR;
+    const ctx = mkCtx({ holdings: [h], lumps: [{ id: 'l', holdingId: 'fd', goalId: 'g1', schemeCode: 'FD-fd', date: '2025-01-01', amount: 100000 }], series: {}, now: asOf });
+    const c = C.computeHolding(h, ctx);
+    const hand = 100000 * Math.pow(1 + 0.07 / 4, 4); // 1,07,185.90
+    return { pass: near(c.value, hand, 0.01) && near(c.xirr, Math.pow(1.0175, 4) - 1, 1e-6), detail: `value ${c.value.toFixed(2)} vs hand ${hand.toFixed(2)}, XIRR ${(c.xirr * 100).toFixed(3)}%` };
+  });
+  test('FD: interest stops at maturity; simple interest option', () => {
+    const h = { id: 'fd2', kind: 'fd', fdRate: 8, fdCompounding: 'simple', fdMaturity: '2026-01-01' };
+    const v = C.fdValue(h, 100000, D('2025-01-01'), D('2027-06-01'));
+    const hand = 100000 * (1 + 0.08 * ((D('2026-01-01') - D('2025-01-01')) / C.YEAR));
+    return { pass: near(v, hand, 0.01), detail: `${v.toFixed(2)} vs ${hand.toFixed(2)}` };
+  });
+  test('FD projection grows at its effective annual rate', () => {
+    const h = { kind: 'fd', fdRate: 7, fdCompounding: 'quarterly' };
+    return near(C.expectedReturn(h, { settings: { scenario: 'optimistic' } }), Math.pow(1.0175, 4) - 1, 1e-12);
+  });
   test('Seed has exactly 8 goals and no funds', () => C.SEED_GOALS.length === 8 && C.SEED_GOALS.every(g => !('schemeCode' in g) && !('sipAmount' in g)));
   return results;
 }

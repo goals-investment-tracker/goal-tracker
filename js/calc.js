@@ -202,7 +202,24 @@ export function xirr(f) {
 /* ---------- model helpers ----------
  ctx = { holdings, lumps, overrides (map key->{action,amount}), settings, goals,
          seriesOf(code) -> series, metaOf(code) -> {category}, now (UTC ms) } */
+/* ---------- fixed deposits ---------- */
+export const FD_COMPOUNDING = { quarterly: 4, monthly: 12, halfyearly: 2, yearly: 1, simple: 0 };
+export function isFD(h) { return !!h && h.kind === 'fd'; }
+// Effective annual rate (decimal) of an FD, used for projections.
+export function fdEffectiveRate(h) {
+  const r = (+h.fdRate || 0) / 100; const n = FD_COMPOUNDING[h.fdCompounding || 'quarterly'];
+  return n ? Math.pow(1 + r / n, n) - 1 : r;
+}
+// Value of one deposit on date `asOf`. Interest stops at maturity (if set).
+export function fdValue(h, amount, start, asOf) {
+  const end = h.fdMaturity ? Math.min(parse(h.fdMaturity), asOf) : asOf;
+  const yrs = Math.max(0, (end - start) / YEAR);
+  const r = (+h.fdRate || 0) / 100; const n = FD_COMPOUNDING[h.fdCompounding || 'quarterly'];
+  return n ? amount * Math.pow(1 + r / n, n * yrs) : amount * (1 + r * yrs);
+}
+
 export function expectedReturn(h, ctx) {
+  if (isFD(h)) return fdEffectiveRate(h);
   const code = String(h.schemeCode);
   const base = ctx.settings && ctx.settings.expectedReturns && ctx.settings.expectedReturns[code] != null
     ? +ctx.settings.expectedReturns[code]
@@ -214,6 +231,20 @@ export function computeHolding(h, ctx, asOf) {
   asOf = asOf || ctx.now;
   const cacheKey = h.id + '@' + asOf;
   if (ctx._hc && ctx._hc.has(cacheKey)) return ctx._hc.get(cacheKey);
+  if (isFD(h)) {
+    const txns = []; let value = 0;
+    for (const l of (ctx.lumps || []).filter(l => l.holdingId === h.id)) {
+      const t = parse(l.date); if (t > asOf) continue;
+      const v = fdValue(h, +l.amount, t, asOf); value += v;
+      txns.push({ t, type: 'FD', amount: +l.amount, nav: null, navDate: null, units: 0, value: v, lumpId: l.id, note: l.note });
+    }
+    txns.sort((a, b) => a.t - b.t);
+    const invested = txns.reduce((a, x) => a + x.amount, 0);
+    const flows = txns.map(x => ({ t: x.t, a: -x.amount })); if (value > 0) flows.push({ t: asOf, a: value });
+    const res = { txns, invested, units: 0, value, gain: value - invested, abs: invested ? value / invested - 1 : null, xirr: xirr(flows), flows, count: 0, nav: null, navMissing: false, atCost: 0 };
+    if (ctx._hc) ctx._hc.set(cacheKey, res);
+    return res;
+  }
   const s = ctx.seriesOf(String(h.schemeCode)) || [];
   const sd = (ctx.settings && ctx.settings.stampDuty === false) ? 1 : 0.99995;
   const ov = ctx.overrides || {};
@@ -235,13 +266,15 @@ export function computeHolding(h, ctx, asOf) {
   const lt = navAsOf(s, asOf) || (s.length ? s[s.length - 1] : null);
   const invested = txns.reduce((a, x) => a + x.amount, 0);
   const units = txns.reduce((a, x) => a + (x.units || 0), 0);
-  const value = lt ? units * lt[1] : 0;
+  // Purchases with no NAV to price them (NAV not loaded yet) are shown at cost, so value never drops to zero.
+  const atCost = txns.filter(x => x.navMissing).reduce((a, x) => a + x.amount, 0);
+  const value = (lt ? units * lt[1] : 0) + atCost;
   const flows = txns.filter(x => x.amount > 0).map(x => ({ t: x.t, a: -x.amount }));
   if (value > 0) flows.push({ t: asOf, a: value });
   const res = {
     txns, invested, units, value, gain: value - invested, abs: invested ? value / invested - 1 : null,
     xirr: xirr(flows), flows, count: txns.filter(x => x.type === 'SIP' && !x.skipped).length,
-    nav: lt, navMissing: txns.some(x => x.navMissing) || (!lt && txns.length > 0)
+    nav: lt, navMissing: txns.some(x => x.navMissing) || (!lt && txns.length > 0), atCost
   };
   if (ctx._hc) ctx._hc.set(cacheKey, res);
   return res;
